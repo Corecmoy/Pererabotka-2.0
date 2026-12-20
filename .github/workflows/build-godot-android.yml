@@ -95,6 +95,22 @@ jobs:
           echo "Project files:"
           find "$PROJECT_DIR" -maxdepth 3 -type f | head -250
 
+      - name: Reject incorrect 3D source before Android export
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Checking the game core is a 2D pixel-art project before applying any build patches."
+          if grep -R -n -E '\\b(Node3D|MeshInstance3D|CharacterBody3D|Camera3D|StaticBody3D|DirectionalLight3D|OmniLight3D|SpotLight3D|WorldEnvironment|StandardMaterial3D|BoxMesh|SphereMesh|CylinderMesh|CapsuleMesh)\\b' \
+              "$PROJECT_DIR/scripts" --include='*.gd'; then
+            echo "::error::The checked-in source still contains 3D gameplay/rendering code. Refusing to produce a misleading APK. Rebuild the game core as 2D sprites/TileMaps/2D physics first."
+            exit 1
+          fi
+          if grep -n -E 'renderer/rendering_method.*(forward_plus|mobile)' "$PROJECT_DIR/project.godot"; then
+            echo "::error::The project renderer is configured for a 3D rendering path."
+            exit 1
+          fi
+          echo "2D source preflight passed."
+
       - name: Repair known Godot 4 GDScript source errors
         shell: bash
         run: |
