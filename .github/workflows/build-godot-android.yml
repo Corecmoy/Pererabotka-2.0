@@ -32,7 +32,8 @@ jobs:
         run: |
           set -euo pipefail
           if compgen -G "pererabotka_godot_godot_project.zip.part*" > /dev/null; then
-            cat pererabotka_godot_godot_project.zip.part* > pererabotka_godot_godot_project.zip
+            cat pererabotka_godot_godot_project.zip.part* > /tmp/pererabotka_project.zip.b64
+            base64 --decode /tmp/pererabotka_project.zip.b64 > pererabotka_godot_godot_project.zip
           fi
           unzip -tq pererabotka_godot_godot_project.zip >/dev/null
           echo "Godot project archive reconstructed and verified."
