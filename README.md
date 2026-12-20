@@ -3,7 +3,7 @@
 Основной репозиторий игры «Переработка» для Android.
 
 - Движок: Godot 4.4.1.
-- Полный исходный проект: `pererabotka_godot_godot_project.zip`.
+- Полный исходный проект хранится в девяти частях `pererabotka_godot_godot_project.zip.part00..08`; Android workflow собирает их обратно в ZIP и проверяет архив.
 - Графические материалы и постеры: каталог `art/`.
 - Скрипты доработки и интеграции проекта: каталог `patches/`.
 - Автоматическая Android-сборка: `.github/workflows/build-godot-android.yml`.
