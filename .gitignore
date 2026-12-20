@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.import
+.godot/
+.export/
+build/
+*.apk
+*.aab
+*.keystore
+*.jks
+*.log

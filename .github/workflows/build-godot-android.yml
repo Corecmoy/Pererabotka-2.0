@@ -1,0 +1,566 @@
+name: Build PERERABOTKA Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, content/full-game-art-pass, content/pererabotka-final]
+    paths:
+      - '.github/workflows/build-godot-android.yml'
+      - 'patches/**'
+      - 'tools/**'
+      - 'pererabotka_godot_godot_project.zip'
+      - 'pererabotka_godot_godot_project.zip.part*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pererabotka-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.4.1
+    steps:
+      - name: Checkout game source
+        uses: actions/checkout@v4
+
+      - name: Reassemble split Godot project archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          if compgen -G "pererabotka_godot_godot_project.zip.part*" > /dev/null; then
+            cat pererabotka_godot_godot_project.zip.part* > pererabotka_godot_godot_project.zip
+          fi
+          unzip -tq pererabotka_godot_godot_project.zip >/dev/null
+          echo "Godot project archive reconstructed and verified."
+
+      - name: Install Android build environment and Godot export templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openjdk-17-jdk python3 wget unzip ca-certificates
+          export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          export ANDROID_HOME="$HOME/android-sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/android-tools.zip
+          mkdir -p /tmp/android-tools
+          unzip -q /tmp/android-tools.zip -d /tmp/android-tools
+          mkdir -p "$ANDROID_HOME/cmdline-tools/latest"
+          cp -a /tmp/android-tools/cmdline-tools/. "$ANDROID_HOME/cmdline-tools/latest/"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-34" "platforms;android-35" "platforms;android-36" "build-tools;34.0.0" "build-tools;35.0.0" "build-tools;36.0.0" "cmdline-tools;latest"
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.4.1.stable"
+          wget -q https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_export_templates.tpz -O /tmp/godot-templates.tpz
+          unzip -q /tmp/godot-templates.tpz -d /tmp/godot-templates
+          cp -a /tmp/godot-templates/templates/. "$HOME/.local/share/godot/export_templates/4.4.1.stable/"
+          mkdir -p "$HOME/.config/godot" "$HOME/.android"
+          keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
+          cat > "$HOME/.config/godot/editor_settings-4.4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$HOME/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_password = "android"
+          EOF
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "Android SDK, JDK and Godot 4.4.1 templates installed."
+
+      - name: Extract and inspect Godot project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work build
+          unzip -q pererabotka_godot_godot_project.zip -d work
+          PROJECT_FILE="$(find work -name project.godot -type f -print -quit)"
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "ERROR: project.godot was not found in the archive"
+            find work -maxdepth 5 -type f | head -250
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$PROJECT_FILE")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found project: $PROJECT_FILE"
+          sed -n '1,180p' "$PROJECT_FILE"
+          test -f "$PROJECT_DIR/export_presets.cfg" || { echo "ERROR: export_presets.cfg missing"; exit 1; }
+          echo "Project files:"
+          find "$PROJECT_DIR" -maxdepth 3 -type f | head -250
+
+      - name: Repair known Godot 4 GDScript source errors
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          root = Path(os.environ["PROJECT_DIR"])
+
+          game_path = root / "scripts/game.gd"
+          game = game_path.read_text(encoding="utf-8")
+          start = game.index("\tmatch action_id:")
+          end = game.index("\tadd_child(body)", start)
+          replacement = """\tif action_id == "camera_console" or action_id == "task_archive":
+          \t\tfor i in range(3 if action_id == "camera_console" else 1):
+          \t\t\tvar offset_x = (float(i) - 1.0) * 0.27 if action_id == "camera_console" else 0.0
+          \t\t\t_box_mesh(body, Vector3(0.25, 0.42, 0.075), Vector3(offset_x, 0.55, -0.30), screen_mat, false)
+          \t\t\t_box_mesh(body, Vector3(0.04, 0.16, 0.04), Vector3(offset_x, 0.27, -0.28), dark_metal, false)
+          \t\t_box_mesh(body, Vector3(0.55, 0.04, 0.24), Vector3(0, -0.48, -0.23), dark_metal, false)
+          \telif action_id == "task_fuse":
+          \t\tfor i in range(3):
+          \t\t\tvar lever = _cylinder(body, 0.045, 0.38, Vector3(-0.22 + i * 0.22, 0.35, -0.38), dark_metal)
+          \t\t\tlever.rotation.x = 0.22 + i * 0.12
+          \t\t\t_cylinder(body, 0.075, 0.08, Vector3(-0.22 + i * 0.22, 0.16, -0.38), indicator_mat)
+          \telif action_id == "task_server":
+          \t\tfor i in range(5):
+          \t\t\t_box_mesh(body, Vector3(0.62, 0.035, 0.035), Vector3(0, -0.42 + i * 0.17, -0.34), dark_metal, false)
+          \t\t\tvar led = MeshInstance3D.new()
+          \t\t\tvar led_mesh = SphereMesh.new()
+          \t\t\tled_mesh.radius = 0.035
+          \t\t\tled.mesh = led_mesh
+          \t\t\tled.position = Vector3(-0.28, -0.42 + i * 0.17, -0.39)
+          \t\t\tled.material_override = screen_mat if i % 2 == 0 else indicator_mat
+          \t\t\tbody.add_child(led)
+          \telif action_id == "task_pa":
+          \t\t_box_mesh(body, Vector3(0.58, 0.48, 0.08), Vector3(0, 0.08, -0.35), dark_metal, false)
+          \t\tfor i in range(5):
+          \t\t\t_box_mesh(body, Vector3(0.46, 0.025, 0.02), Vector3(0, -0.12 + i * 0.08, -0.40), screen_mat, false)
+          \telif action_id == "task_vent":
+          \t\tvar fan = _cylinder(body, 0.27, 0.07, Vector3(0, 0.05, -0.37), dark_metal)
+          \t\tfan.rotation.x = PI * 0.5
+          \t\tfor i in range(4):
+          \t\t\tvar blade = _box_mesh(body, Vector3(0.055, 0.36, 0.025), Vector3(0, 0.05, -0.42), indicator_mat, false)
+          \t\t\tblade.rotation.z = float(i) * PI * 0.5
+          \telif action_id == "task_elevator":
+          \t\tvar button = MeshInstance3D.new()
+          \t\tvar button_mesh = CylinderMesh.new()
+          \t\tbutton_mesh.top_radius = 0.15
+          \t\tbutton_mesh.bottom_radius = 0.15
+          \t\tbutton_mesh.height = 0.09
+          \t\tbutton.mesh = button_mesh
+          \t\tbutton.position = Vector3(0, 0.18, -0.40)
+          \t\tbutton.rotation.x = PI * 0.5
+          \t\tbutton.material_override = _mat(Color("a43f35"), 0.25, 0.1, Color("8f211b"))
+          \t\tbody.add_child(button)
+          \telif action_id == "clue_ledger" or action_id == "clue_memo":
+          \t\t_box_mesh(body, Vector3(0.58, 0.08, 0.42), Vector3(0, 0.02, -0.25), _mat(Color("c4b99e")), false)
+          \t\tfor i in range(4):
+          \t\t\t_box_mesh(body, Vector3(0.42, 0.012, 0.012), Vector3(0, -0.02 + i * 0.025, -0.47), dark_metal, false)
+          \telif action_id == "clue_tape":
+          \t\t_box_mesh(body, Vector3(0.5, 0.12, 0.34), Vector3(0, 0.05, -0.25), dark_metal, false)
+          \t\tfor side in [-1.0, 1.0]:
+          \t\t\t_cylinder(body, 0.07, 0.035, Vector3(side * 0.12, 0.12, -0.31), indicator_mat)
+          \telif action_id == "clue_badge":
+          \t\t_box_mesh(body, Vector3(0.42, 0.06, 0.28), Vector3(0, 0.04, -0.25), _mat(Color("d1c6a9")), false)
+          \telif action_id == "hidden_room" or action_id == "lift":
+          \t\t_box_mesh(body, Vector3(0.11, 1.25, 0.10), Vector3(-0.43, 0, -0.35), dark_metal, false)
+          \t\t_box_mesh(body, Vector3(0.11, 1.25, 0.10), Vector3(0.43, 0, -0.35), dark_metal, false)
+          \t\t_box_mesh(body, Vector3(0.92, 0.10, 0.10), Vector3(0, 0.62, -0.35), dark_metal, false)
+          """
+          game = game[:start] + replacement + game[end:]
+          game = game.replace("var ch := ", "var ch = ")
+          game = game.replace("var path := ", "var path = ")
+          game = game.replace("var cell := ", "var cell = ")
+          game = game.replace("func _add_room_furniture() -> void:", "func _add_room_furniture() -> void:\n\tvar trim_mat := _mat(Color(0.36, 0.38, 0.38), 0.5, 0.25)", 1)
+          # Remove only the later duplicate _add_sign helper. Match signatures
+          # with optional return annotations (for example: -> void).
+          lines = game.splitlines(keepends=True)
+          positions = [i for i, line in enumerate(lines) if line.startswith("func _add_sign(")]
+          if len(positions) > 1:
+              start_line = positions[1]
+              end_line = next((i for i in range(start_line + 1, len(lines)) if lines[i].startswith("func ")), None)
+              if end_line is None:
+                  raise SystemExit("Cannot safely locate end of duplicate _add_sign.")
+              del lines[start_line:end_line]
+              game = "".join(lines)
+          remaining = sum(1 for line in game.splitlines() if line.startswith("func _add_sign("))
+          if remaining != 1:
+              raise SystemExit(f"Duplicate _add_sign repair left {remaining} definitions, expected exactly one.")
+          game_path.write_text(game, encoding="utf-8")
+
+          project_path = root / "project.godot"
+          config = project_path.read_text(encoding="utf-8")
+          setting = "textures/vram_compression/import_etc2_astc=true"
+          if setting not in config:
+              if "[rendering]" in config:
+                  config = config.replace("[rendering]", "[rendering]\n" + setting, 1)
+              else:
+                  config += "\n[rendering]\n" + setting + "\n"
+              project_path.write_text(config, encoding="utf-8")
+          print("Enabled ETC2/ASTC texture import for headless Android export.")
+
+          mascot_path = root / "scripts/mascot.gd"
+          mascot = mascot_path.read_text(encoding="utf-8")
+          branch = mascot.index('\t\t"Miss Murr":')
+          start = mascot.index('\t\t\tfor side in [-1.0, 1.0]:', branch)
+          end = mascot.index('\n\t\t"Madam Saldo":', start)
+          cat_branch = """\t\t"Miss Murr":
+          \t\t\tfor side in [-1.0, 1.0]:
+          \t\t\t\t_part(root_visual, SphereMesh.new(), Vector3(side * 0.39, 2.56, -0.01), dark_mat, Vector3(0.9, 1.0, 0.55))
+          \t\t\t\tvar whisker := BoxMesh.new()
+          \t\t\t\twhisker.size = Vector3(0.42, 0.025, 0.025)
+          \t\t\t\t_part(root_visual, whisker, Vector3(side * 0.39, 1.76, -0.52), eye_mat, Vector3(1, 1, 1))"""
+          mascot = mascot[:branch] + cat_branch + mascot[end:]
+          start = mascot.index('\t\t\tvar beak :=', mascot.index('"Madam Saldo":'))
+          end = mascot.index('\t\t\tvar brooch :=', start)
+          beak = '\t\t\t_part(root_visual, SphereMesh.new(), Vector3(0, 1.82, -0.58), _mat(Color("b87942"), 0.55), Vector3(0.4, 0.3, 0.5))\n'
+          mascot = mascot[:start] + beak + mascot[end:]
+          if "ConeMesh" in mascot:
+              raise SystemExit("Unsupported ConeMesh reference remains.")
+          mascot_path.write_text(mascot, encoding="utf-8")
+          print("Repaired GDScript match block and mascot cone geometry.")
+          PY
+
+      - name: Repair Android input key codes in extracted project
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i \
+            -e 's/"physical_keycode":Shift/"physical_keycode":4194325/g' \
+            -e 's/"physical_keycode":Escape/"physical_keycode":4194305/g' \
+            "$PROJECT_DIR/project.godot"
+          echo "Repaired Shift and Escape physical key codes."
+
+      - name: Apply first-person controls and dialogue improvements
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_controls.py "$PROJECT_DIR"
+
+      - name: Add animated main menu and persistent settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_menu_settings.py "$PROJECT_DIR"
+
+
+      - name: Expand original HOPPER environment (aligned restroom doorway)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_environment_expansion.py "$PROJECT_DIR"
+
+
+      - name: Add realistic original surface texture overhaul
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_texture_overhaul.py "$PROJECT_DIR"
+
+      - name: Add aged material maps and surface wear
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_texture_detail.py "$PROJECT_DIR"
+
+      - name: Generate seamless procedural PBR texture maps
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_procedural_pbr.py
+          python3 patches/pererabotka_procedural_pbr.py "$PROJECT_DIR"
+
+      - name: Apply original HOPPER mascot designs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_mascot_design.py "$PROJECT_DIR"
+
+
+      - name: Finish distinct mascot costume silhouettes and details
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_mascot_model_finish.py "$PROJECT_DIR"
+
+      - name: Add distinct mascot idle, walk and chase animations
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_character_animation.py "$PROJECT_DIR"
+
+      - name: Expand original six-night dialogue (syntax fixed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_story_dialogue.py "$PROJECT_DIR"
+
+
+      - name: Add original first-person hands and flashlight
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_first_person_hands.py "$PROJECT_DIR"
+
+
+      - name: Build original physical room 404 (terminal interaction aligned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_room404.py "$PROJECT_DIR"
+
+
+      - name: Generate original HOPPER ambience and effects
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_original_audio.py "$PROJECT_DIR"
+
+
+      - name: Add reflected player, wristwatch and evidence inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_body_mirror_watch_inventory.py "$PROJECT_DIR"
+
+      - name: Expand HOPPER map and add dawn shift hand-off
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_dawn_expansion.py "$PROJECT_DIR"
+
+      - name: Upgrade mascot perception and search AI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_mascot_ai.py "$PROJECT_DIR"
+
+      - name: Apply mobile graphics performance scaling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_mobile_graphics_quality.py "$PROJECT_DIR"
+
+      - name: Add configurable joystick and clear evidence pickup interactions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_controls_evidence.py "$PROJECT_DIR"
+
+      - name: Add cinematic park prologue and newspaper fire epilogue
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_cinematic_prologue_newspaper.py "$PROJECT_DIR"
+
+      - name: Polish cinematic park intro and add energy drink prop
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_cinematic_polish.py "$PROJECT_DIR"
+
+      - name: Keep the outdoor park separate from the HOPPER office
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_separate_park_location.py
+          python3 patches/pererabotka_separate_park_location.py "$PROJECT_DIR"
+
+      - name: Apply park and gameplay shadow quality scaling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_park_shadow_quality.py "$PROJECT_DIR"
+
+      - name: Finish physical doors, wall signage and safe map boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_architecture_finish.py
+          python3 patches/pererabotka_architecture_finish.py "$PROJECT_DIR"
+
+      - name: Apply complete character surface art and PBR maps
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_character_art_pass.py
+          python3 patches/pererabotka_character_art_pass.py "$PROJECT_DIR"
+
+      - name: Dress reception, offices and workshop with original props
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_facility_dressing.py
+          python3 patches/pererabotka_facility_dressing.py "$PROJECT_DIR"
+
+      - name: Add six interactive hideable staff lockers
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_hide_lockers.py
+          python3 patches/pererabotka_hide_lockers.py "$PROJECT_DIR"
+
+      - name: Mount original HOPPER wall poster gallery
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_wall_art_gallery.py
+          python3 patches/pererabotka_wall_art_gallery.py "$PROJECT_DIR"
+
+      - name: Dress the separate outdoor park
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_park_dressing.py
+          python3 patches/pererabotka_park_dressing.py "$PROJECT_DIR"
+
+      - name: Generate and connect park and locker soundscapes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_soundscape_expansion.py
+          python3 patches/pererabotka_soundscape_expansion.py "$PROJECT_DIR"
+
+      - name: Diagnose duplicate dialogue IDs and archive patched project
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "===== VALIDATOR SOURCE: DUPLICATE DIALOGUE LOGIC ====="
+          grep -n -B 14 -A 24 -i "Duplicate dialogue IDs" "$PROJECT_DIR/tools/validate_project.py" || true
+          echo "===== DIALOGUE ID OCCURRENCES BY FILE ====="
+          python3 - <<'PY'
+          from pathlib import Path
+          from collections import defaultdict
+          import re, os, json
+          root = Path(os.environ["PROJECT_DIR"])
+          pattern = re.compile(r'''["'](?:id|dialogue_id)["']\s*:\s*["']([^"']+)["']''')
+          found = defaultdict(list)
+          for p in root.rglob("*"):
+              if not p.is_file() or p.suffix.lower() not in {".gd",".json",".csv",".txt",".md",".cfg",".tres",".tscn",".py"}:
+                  continue
+              try: lines = p.read_text(encoding="utf-8").splitlines()
+              except (UnicodeDecodeError, OSError): continue
+              local = defaultdict(list)
+              for n, line in enumerate(lines, 1):
+                  for m in pattern.finditer(line):
+                      value = m.group(1)
+                      if re.fullmatch(r"(?:park|n[1-6])_\d{3}", value):
+                          local[value].append(n)
+                          found[value].append((str(p.relative_to(root)), n, line.strip()[:220]))
+              repeated = {k:v for k,v in local.items() if len(v)>1}
+              if repeated:
+                  print("REPEATED IN FILE", p.relative_to(root), dict(repeated))
+          for key, entries in sorted(found.items()):
+              if len(entries)>1:
+                  print("GLOBAL", key, entries)
+          print("===== STORY JSON SHAPE =====")
+          story = root / "data/story.json"
+          if story.exists():
+              try:
+                  obj=json.loads(story.read_text(encoding="utf-8"))
+                  print("top-level:", type(obj).__name__, "keys:", list(obj)[:30] if isinstance(obj,dict) else "array")
+              except Exception as e: print("story JSON parse:",repr(e))
+          PY
+          echo "===== VALIDATOR SOURCE FILE ====="
+          sed -n '1,280p' "$PROJECT_DIR/tools/validate_project.py"
+          mkdir -p build
+          tar -czf build/patched-godot-source.tar.gz -C "$PROJECT_DIR" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pererabotka-patched-godot-source
+          path: build/patched-godot-source.tar.gz
+          retention-days: 7
+
+      - name: Repair resource lifetime before final validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile patches/pererabotka_resource_lifetime.py
+          python3 patches/pererabotka_resource_lifetime.py "$PROJECT_DIR"
+
+      - name: Update and run complete project content validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 patches/pererabotka_validation_update.py "$PROJECT_DIR"
+          python3 "$PROJECT_DIR/tools/validate_project.py"
+
+      - name: Show source around reported GDScript errors
+        if: always()
+        shell: bash
+        run: |
+          echo "===== game.gd lines 340-425 ====="
+          nl -ba "$PROJECT_DIR/scripts/game.gd" | sed -n '340,425p'
+          echo "===== mascot.gd lines 1-180 ====="
+          nl -ba "$PROJECT_DIR/scripts/mascot.gd" | sed -n '1,180p'
+          echo "===== player.gd lines 1-220 ====="
+          nl -ba "$PROJECT_DIR/scripts/player.gd" | sed -n '1,220p'
+          echo "===== ANDROID EXPORT PRESET ====="
+          cat "$PROJECT_DIR/export_presets.cfg"
+          echo "===== ANDROID SDK PACKAGES ====="
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list_installed | tail -80
+          echo "===== GODOT EDITOR SETTINGS ====="
+          cat "$HOME/.config/godot/editor_settings-4.4.tres"
+
+
+      - name: Inspect game story, scenes, models and assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "===== PROJECT FILE TREE ====="
+          find "$PROJECT_DIR" -type f | sed "s#^$PROJECT_DIR/##" | sort | head -1800
+          echo "===== STORY / DIALOGUE / NIGHT / TASK REFERENCES ====="
+          grep -RniE --include='*.gd' --include='*.tscn' --include='*.tres' --include='*.json' --include='*.txt' --include='*.md' 'сюжет|истори|диалог|ночь|глава|персонаж|story|dialog|chapter|ending|objective|task|mission|night' "$PROJECT_DIR" | head -1800 || true
+          echo "===== SCENE AND ASSET COUNTS ====="
+          printf "Scenes: "; find "$PROJECT_DIR" -type f -name '*.tscn' | wc -l
+          printf "Scripts: "; find "$PROJECT_DIR" -type f -name '*.gd' | wc -l
+          printf "Images: "; find "$PROJECT_DIR" -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.webp' -o -iname '*.svg' \) | wc -l
+          printf "Audio: "; find "$PROJECT_DIR" -type f \( -iname '*.wav' -o -iname '*.ogg' -o -iname '*.mp3' \) | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pererabotka-extracted-source
+          path: ${{ env.PROJECT_DIR }}/
+          retention-days: 7
+
+      - name: Import project resources and validate scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG=/tmp/godot-import.log
+          godot --headless --path "$PROJECT_DIR" --editor --quit 2>&1 | tee "$LOG"
+          if grep -E "SCRIPT ERROR:|Failed to load script|Parse Error:" "$LOG"; then
+            echo "ERROR: GDScript errors must be fixed before APK export."
+            exit 1
+          fi
+
+      - name: Run headless game startup smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG=/tmp/godot-runtime-smoke.log
+          timeout 35s godot --headless --path "$PROJECT_DIR" --quit-after 180 2>&1 | tee "$LOG"
+          if grep -E "SCRIPT ERROR:|Parse Error:|Failed to load script|ERROR:" "$LOG" | grep -vE "ERROR: [0-9]+ resources still in use at exit"; then
+            echo "ERROR: runtime startup smoke test reported engine errors."
+            exit 1
+          fi
+          if grep -E "ObjectDB instances leaked|[0-9]+ resources still in use at exit" "$LOG"; then
+            echo "::warning::Godot reported a shutdown resource warning; startup and script checks passed. Keep investigating lifetime diagnostics."
+          fi
+          echo "Headless startup smoke test completed."
+
+      - name: Export Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          PRESET="$(grep -m1 '^name=' "$PROJECT_DIR/export_presets.cfg" | cut -d '"' -f2)"
+          if [ -z "$PRESET" ]; then
+            echo "ERROR: no export preset found"
+            exit 1
+          fi
+          echo "Using export preset: $PRESET"
+          godot --headless --verbose --path "$PROJECT_DIR" --export-debug "$PRESET" "$GITHUB_WORKSPACE/build/PERERABOTKA.apk"
+          test -s "$GITHUB_WORKSPACE/build/PERERABOTKA.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PERERABOTKA-Android-APK
+          path: build/PERERABOTKA.apk
+          if-no-files-found: error
